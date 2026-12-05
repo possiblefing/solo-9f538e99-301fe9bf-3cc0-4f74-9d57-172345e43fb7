@@ -262,13 +262,43 @@ class CalibrationSession:
             }
 
     def reset(self, threshold: float | None = None) -> dict[str, Any]:
-        """重置当前校准进度。可顺带设定新阈值（语义同 set_threshold）。"""
+        """重置当前校准进度。可顺带设定新阈值（语义：无条件清空进度）。
+
+        注意：``reset`` 的名称与语义要求“重置”，因此即使传入的阈值与当前相同，
+        也照常清空进度并作废已发布参数（不同于 ``set_threshold`` 的同值 no-op）。
+        """
         with self.lock:
+            withdrawn = self.published_params is not None
             if threshold is not None:
-                return self.set_threshold(threshold)
+                t = validate_threshold(threshold)
+                old_epoch = self.epoch
+                first_set = self.threshold is None
+                self.threshold = t
+                self.epoch = 1 if first_set else old_epoch + 1
+                self._reset_progress_locked()
+                self.published_params = None
+                evt = self._event(
+                    "calibration_reset",
+                    old_epoch=old_epoch,
+                    new_epoch=self.epoch,
+                    threshold=t,
+                    params_withdrawn=withdrawn,
+                    message="校准进度已重置并设定阈值 %s（旧统计与已发布参数已清除）" % t,
+                )
+                return {
+                    "reset": True,
+                    "changed": True,
+                    "epoch": self.epoch,
+                    "threshold": t,
+                    "params_available": False,
+                    "withdrawn": withdrawn,
+                    "event": evt,
+                    "message": evt["message"],
+                    "config": self.config_dict(),
+                }
+
             old_epoch = self.epoch
             self.epoch += 1
-            self.threshold = self.threshold  # 保留阈值
             self._reset_progress_locked()
             self.published_params = None
             evt = self._event(
@@ -276,6 +306,7 @@ class CalibrationSession:
                 old_epoch=old_epoch,
                 new_epoch=self.epoch,
                 threshold=self.threshold,
+                params_withdrawn=withdrawn,
                 message="校准进度已重置（阈值保留），旧统计与已发布参数已清除",
             )
             return {
@@ -283,6 +314,7 @@ class CalibrationSession:
                 "epoch": self.epoch,
                 "threshold": self.threshold,
                 "params_available": False,
+                "withdrawn": withdrawn,
                 "event": evt,
                 "message": evt["message"],
                 "config": self.config_dict(),
@@ -381,7 +413,16 @@ class CalibrationSession:
         compute_budget: int | None = None,
         retain_limit: int | None = None,
     ) -> dict[str, Any]:
-        """推进一轮校准，返回轮次回执（含三项必显字段）。"""
+        """推进一轮校准，返回轮次回执（含三项必显字段）。
+
+        事务语义：本轮在 ``carry``/``done``/``max_abs_y2`` 的**私有副本**上执行，
+        全部成功后才一次性提交（进度、尺度、轮次记录、以及随请求附带的新上限）。
+        任何失败都不会留下半轮计算：不会出现“二层多算了一条但轮次记录里没有”。
+
+        收紧上限：若上一轮留存条数超过本轮新 ``retain_limit``，先在本轮预算内
+        FIFO 排空留存，仍超额的部分直接丢弃（对应样本回到待首层集合，之后重算
+        并如实计入那一轮实算次数）；规划式同时计入既有留存，保证轮末留存 ≤ 上限。
+        """
         with self.lock:
             if self.threshold is None:
                 raise CalibrationError(
@@ -389,27 +430,29 @@ class CalibrationSession:
                     "threshold_not_set",
                     "尚未设定首层裁剪阈值：请先调用 PUT /calibration/threshold 设定 T，再逐轮推进",
                 )
-            if compute_budget is not None:
-                self.compute_budget = validate_budget(compute_budget)
-            if retain_limit is not None:
-                self.retain_limit = validate_retain(retain_limit)
+            # 先校验、后变更：非法入参不会写入任何配置/状态。
+            new_budget = None if compute_budget is None else validate_budget(compute_budget)
+            new_retain = None if retain_limit is None else validate_retain(retain_limit)
+            B = self.compute_budget if new_budget is None else new_budget
+            R = self.retain_limit if new_retain is None else new_retain
+            T = self.threshold
 
             # 已发布：本轮不再重复计算，只回执当前可取用状态。
             if self.published_params is not None:
-                self.epoch_round += 1
-                self.global_round_seq += 1
+                next_epoch_round = self.epoch_round + 1
+                next_global_round = self.global_round_seq + 1
                 rec = RoundRecord(
-                    round=self.epoch_round,
-                    global_round=self.global_round_seq,
+                    round=next_epoch_round,
+                    global_round=next_global_round,
                     epoch=self.epoch,
                     timestamp=_now_iso(),
-                    threshold=self.threshold,
-                    compute_budget=self.compute_budget,
-                    retain_limit=self.retain_limit,
+                    threshold=T,
+                    compute_budget=B,
+                    retain_limit=R,
                     computations_this_round=0,
                     l1_computations=0,
                     l2_computations=0,
-                    budget_remaining=self.compute_budget,
+                    budget_remaining=B,
                     retained_count=len(self.carry),
                     retained_samples=list(self.carry.keys()),
                     completed_count=len(self.done),
@@ -420,12 +463,18 @@ class CalibrationSession:
                     breakdown={"reason": "batch_already_complete"},
                     message="当前阈值下全批已算完，两层参数已可取用；若改阈值，旧参数会立即撤下并需重新校准",
                 )
+                self._commit_config_locked(new_budget, new_retain)
+                self.epoch_round = next_epoch_round
+                self.global_round_seq = next_global_round
                 self.history.append(rec)
+                if len(self.history) > 200:
+                    self.history.pop(0)
                 return self._round_response(rec)
 
-            B = self.compute_budget
-            R = self.retain_limit
-            T = self.threshold
+            # ---- 以下全部在私有副本上执行，异常时 self 不受影响 ----
+            carry: "OrderedDict[int, np.ndarray]" = OrderedDict(self.carry)
+            done: set[int] = set(self.done)
+            max_abs_y2 = self.max_abs_y2
             used = 0
             l1_runs = 0
             l2_runs = 0
@@ -433,24 +482,39 @@ class CalibrationSession:
             phase_b_acquired = 0
             phase_c_fresh_l2 = 0
             planner_k = 0
+            discarded = 0
 
-            # 阶段 1：留存的首层浮点输出优先跑二层（FIFO）
-            for sid in list(self.carry.keys()):
+            def run_layer2(sample_id: int, h_float: np.ndarray) -> None:
+                nonlocal max_abs_y2
+                h_dequant, _s1, _q = quantize_layer1(h_float, T)
+                y = self.model.layer2_float(h_dequant)  # 单样本二层 = 1 次计算
+                sample_max = float(np.abs(y).max())
+                max_abs_y2 = sample_max if max_abs_y2 is None else max(max_abs_y2, sample_max)
+                done.add(sample_id)
+
+            # 阶段 1：留存的首层浮点输出优先跑二层（FIFO，受本轮预算约束）
+            for sid in list(carry.keys()):
                 if used >= B:
                     break
-                h = self.carry[sid]
-                self._run_layer2_locked(sid, h, T)
-                del self.carry[sid]
+                run_layer2(sid, carry.pop(sid))
                 used += 1
                 l2_runs += 1
                 phase_a_drained += 1
 
+            # 收紧留存上限：预算内排空后仍超额的首层输出直接丢弃，
+            # 对应样本回到待首层集合（之后重算，计入实际计算次数）。
+            while len(carry) > R:
+                carry.popitem(last=False)
+                discarded += 1
+
             # 阶段 2+3：新样本的首层波次与同轮二层
-            pending = [i for i in range(self.n_samples) if i not in self.done and i not in self.carry]
+            pending = [i for i in range(self.n_samples) if i not in done and i not in carry]
             if used < B and pending:
                 b_rem = B - used
-                # 留存感知的首层条数上限，保证轮末留存 <= R
-                k_max = min(len(pending), b_rem, (b_rem + R) // 2)
+                # 留存感知的首层条数上限：同时计入阶段 1 后仍留存的条数，
+                # 保证“既有留存 + 本轮新增留存” <= R。
+                k_max = min(len(pending), b_rem, (b_rem + R - len(carry)) // 2)
+                k_max = max(0, k_max)
                 planner_k = k_max
                 fresh: "OrderedDict[int, np.ndarray]" = OrderedDict()
                 for sid in pending[:k_max]:
@@ -464,25 +528,30 @@ class CalibrationSession:
                 l2_now = min(len(fresh), b_after_l1)
                 fresh_items = list(fresh.items())
                 for sid, h in fresh_items[:l2_now]:
-                    self._run_layer2_locked(sid, h, T)
+                    run_layer2(sid, h)
                     used += 1
                     l2_runs += 1
                     phase_c_fresh_l2 += 1
 
                 # 未及二层的首层浮点输出留到下轮（规划保证条数 <= R）
                 for sid, h in fresh_items[l2_now:]:
-                    self.carry[sid] = h
+                    carry[sid] = h
 
-            if len(self.carry) > R:  # 不变量兜底
-                raise CalibrationError(500, "retention_cap_violation", "调度器内部错误：留存条数超过上限")
+            if len(carry) > R:  # 规划不变量兜底：宁可丢弃也不留半轮 500
+                while len(carry) > R:
+                    carry.popitem(last=False)
+                    discarded += 1
+            if used > B:  # 记账自检
+                raise CalibrationError(500, "budget_violation", "调度器内部错误：本轮实算超过预算")
 
-            published_now = self._publish_if_complete_locked()
+            published_now = len(done) == self.n_samples
+            new_params = self._make_params_locked(done if published_now else None, max_abs_y2, T) if published_now else None
 
-            self.epoch_round += 1
-            self.global_round_seq += 1
-            retained_ids = list(self.carry.keys())
-            completed_ids = sorted(self.done)
-            pending_ids = [i for i in range(self.n_samples) if i not in self.done and i not in self.carry]
+            next_epoch_round = self.epoch_round + 1
+            next_global_round = self.global_round_seq + 1
+            retained_ids = list(carry.keys())
+            completed_ids = sorted(done)
+            pending_ids = [i for i in range(self.n_samples) if i not in done and i not in carry]
 
             if published_now:
                 msg = (
@@ -502,10 +571,12 @@ class CalibrationSession:
                     "参数暂不可取用"
                     % (used, l1_runs, l2_runs, len(completed_ids), self.n_samples)
                 )
+            if discarded:
+                msg += "；因留存上限收紧，丢弃了 %d 条超额首层输出，相关样本将重算" % discarded
 
             rec = RoundRecord(
-                round=self.epoch_round,
-                global_round=self.global_round_seq,
+                round=next_epoch_round,
+                global_round=next_global_round,
                 epoch=self.epoch,
                 timestamp=_now_iso(),
                 threshold=T,
@@ -521,61 +592,83 @@ class CalibrationSession:
                 completed_samples=completed_ids,
                 pending_samples=pending_ids,
                 params_available=published_now,
-                max_abs_layer2=self.max_abs_y2,
+                max_abs_layer2=max_abs_y2,
                 breakdown={
                     "phase_a_drained_carried_l2": phase_a_drained,
                     "phase_b_layer1_acquired": phase_b_acquired,
                     "phase_c_same_round_layer2": phase_c_fresh_l2,
                     "planned_layer1_count": planner_k,
+                    "discarded_over_limit": discarded,
                     "retention_cap": R,
                     "compute_budget": B,
                 },
                 message=msg,
             )
+
+            # ---- 一次性提交：只有走到这里才改变会话可见状态 ----
+            self.carry = carry
+            self.done = done
+            self.max_abs_y2 = max_abs_y2
+            self._commit_config_locked(new_budget, new_retain)
+            self.epoch_round = next_epoch_round
+            self.global_round_seq = next_global_round
+            self.published_params = new_params
             self.history.append(rec)
             if len(self.history) > 200:
                 self.history.pop(0)
+            if published_now:
+                self._record_publish_event_locked()
             return self._round_response(rec)
 
-    # ------------------------------------------------------------- internals
-    def _run_layer2_locked(self, sample_id: int, h_float: np.ndarray, threshold: float) -> np.ndarray:
-        """首层量化反量化 + 二层前向，更新全批最大绝对值与完成集合。"""
-        h_dequant, _s1, _q = quantize_layer1(h_float, threshold)
-        y = self.model.layer2_float(h_dequant)  # 单样本二层 = 1 次计算
-        sample_max = float(np.abs(y).max())
-        self.max_abs_y2 = sample_max if self.max_abs_y2 is None else max(self.max_abs_y2, sample_max)
-        self.done.add(sample_id)
-        return y
+    def _commit_config_locked(self, new_budget: int | None, new_retain: int | None) -> None:
+        """提交随推进请求附带的上限（仅在轮次成功时调用）。"""
+        if new_budget is None and new_retain is None:
+            return
+        if new_budget is not None:
+            self.compute_budget = new_budget
+        if new_retain is not None:
+            self.retain_limit = new_retain
+        self._event(
+            "config_updated",
+            compute_budget=self.compute_budget,
+            retain_limit=self.retain_limit,
+            source="rounds/advance",
+            message="每轮计算上限/留存条数上限已随本轮推进更新，对后续轮次生效",
+        )
 
-    def _publish_if_complete_locked(self) -> bool:
-        if len(self.done) == self.n_samples and self.threshold is not None:
-            s1 = float(self.threshold) / INT8_MAX
-            s2 = float(self.max_abs_y2) / INT8_MAX
-            self.published_params = {
-                "threshold": float(self.threshold),
-                "scale_layer1": s1,
-                "scale_layer2": s2,
-                "quantization_scheme": "symmetric_int8",
-                "int8_range": [INT8_MIN, INT8_MAX],
-                "scale_formula": {
-                    "layer1": "threshold / 127",
-                    "layer2": "max(abs(layer2_full_batch_output)) / 127",
-                },
-                "max_abs_layer2_output": float(self.max_abs_y2),
-                "calibration_sample_count": self.n_samples,
-                "epoch": self.epoch,
-                "published_at": _now_iso(),
-            }
-            self._event(
-                "params_published",
-                epoch=self.epoch,
-                threshold=self.threshold,
-                scale_layer1=s1,
-                scale_layer2=s2,
-                message="按当前阈值算齐全批，两层激活量化尺度已发布并可取用",
-            )
-            return True
-        return False
+    # ------------------------------------------------------------- internals
+    def _make_params_locked(self, complete: set[int] | None, max_abs_y2: float | None, threshold: float) -> dict[str, Any] | None:
+        """仅当全批算齐时构造待发布参数（纯函数，不修改会话状态）。"""
+        if complete is None or len(complete) != self.n_samples:
+            return None
+        s1 = float(threshold) / INT8_MAX
+        s2 = float(max_abs_y2) / INT8_MAX
+        return {
+            "threshold": float(threshold),
+            "scale_layer1": s1,
+            "scale_layer2": s2,
+            "quantization_scheme": "symmetric_int8",
+            "int8_range": [INT8_MIN, INT8_MAX],
+            "scale_formula": {
+                "layer1": "threshold / 127",
+                "layer2": "max(abs(layer2_full_batch_output)) / 127",
+            },
+            "max_abs_layer2_output": float(max_abs_y2),
+            "calibration_sample_count": self.n_samples,
+            "epoch": self.epoch,
+            "published_at": _now_iso(),
+        }
+
+    def _record_publish_event_locked(self) -> None:
+        p = self.published_params or {}
+        self._event(
+            "params_published",
+            epoch=self.epoch,
+            threshold=p.get("threshold"),
+            scale_layer1=p.get("scale_layer1"),
+            scale_layer2=p.get("scale_layer2"),
+            message="按当前阈值算齐全批，两层激活量化尺度已发布并可取用",
+        )
 
     def _round_response(self, rec: RoundRecord) -> dict[str, Any]:
         d = rec.to_dict()

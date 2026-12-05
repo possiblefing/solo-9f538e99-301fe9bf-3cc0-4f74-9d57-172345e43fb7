@@ -38,15 +38,23 @@ class AdvanceIn(BaseModel):
         default=None,
         ge=1,
         le=1024,
-        description="可选：本轮临时/持久更新每轮计算次数上限；不传则沿用配置。",
-        examples=[6],
+        description=(
+            "可选：随本轮推进更新每轮计算次数上限；不传则沿用已提交配置。"
+            "该值仅在轮次成功提交后生效；轮次失败（如入参非法、未设阈值）时既不生效，"
+            "也不影响进度/尺度/轮次记录。"
+        ),
+        examples=[1],
     )
     retain_limit: int | None = Field(
         default=None,
         ge=1,
         le=128,
-        description="可选：本轮临时/持久更新首层输出留存条数上限；不传则沿用配置。",
-        examples=[2],
+        description=(
+            "可选：随本轮推进更新首层输出留存条数上限；不传则沿用已提交配置。"
+            "若上一轮留存超过新上限，本轮会先 FIFO 排空/丢弃超额首层输出，"
+            "被丢弃样本之后重算并计入实际次数。轮次失败时该值不生效。"
+        ),
+        examples=[1],
     )
 
 

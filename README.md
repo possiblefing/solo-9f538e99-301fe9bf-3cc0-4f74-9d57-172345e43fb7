@@ -45,9 +45,43 @@ s2 = max_i | y_i | / 127         # 二层尺度：全批输出最大绝对值除
 
 1. **留存 drain**：上一轮留下的首层浮点输出按 FIFO 跑二层；
 2. **首层波次**：未跑首层的样本按编号顺序跑首层。计划条数
-   `k = min(待首层数, 剩余预算 b, floor((b + R) / 2))`，保证轮末留存 ≤ R；
+   `k = min(待首层数, 剩余预算 b, floor((b + R - 既有留存) / 2))`，保证轮末留存 ≤ R；
 3. **同轮二层**：本轮新算的首层输出按 FIFO 用剩余预算跑二层；没轮到的首层浮点
    输出进入跨轮留存。
+
+### 2.1 中途收紧上限（两种用法都支持）
+
+已留存若干条首层输出时，可以把 `compute_budget` 与 `retain_limit` **同时调低**：
+
+- **用法 A（先改配置再推进）**：`PUT /calibration/config {"compute_budget":1,"retain_limit":1}`，
+  再 `POST /calibration/rounds/advance {}`；
+- **用法 B（推进时附带新上限）**：`POST /calibration/rounds/advance
+  {"compute_budget":1,"retain_limit":1}`。
+
+两种用法语义一致：新上限在**本轮内**生效，轮次成功后写入配置供后续轮次沿用。若
+上一轮留存超过新 `retain_limit`，本轮先按 FIFO 排空（受本轮预算限制），仍超额的
+首层输出**直接丢弃**，对应样本回到待重算集合；其首层之后的重新执行如实计入那一轮的
+`computations_this_round`（`breakdown.discarded_over_limit` 记录丢弃条数）。已完成样本
+与当前阈值下的二层最大绝对值统计**继续有效**，不会因收紧而回退。收紧后可继续推进，
+直到四条样本在当前阈值下算齐才发布两层尺度。
+
+例如 N=4、先 `B=4/R=4` 跑一轮（实算 4、留存 4），再同时降到 1：
+
+| 轮次 | 本轮实算 | 首层 | 二层 | 丢弃 | 轮末留存 | 已完成 | 参数 |
+|---|---|---|---|---|---|---|---|
+| 预热（1/1 之前） | 4 | 4 | 0 | 0 | 4 | 0 | 不可用 |
+| 收紧轮 | **1** | 0 | 1（drain s0） | **2**（s2,s3 超额） | **1**（s1） | 1 | 不可用 |
+| 之后每轮 | 1 | 0 或 1 | 0 或 1 | 0 | 0 或 1 | 递增 | 4/4 时发布 |
+
+### 2.2 轮次原子性与查询可见性
+
+- `advance` 在会话状态的**私有副本**上计算，成功后才一次性提交（进度、二层统计、
+  轮次记录、随请求的新上限一起提交）。任何一步抛错/校验失败都不会留下半轮计算，
+  因此不会出现“二层多算了一条但轮次记录里没有这笔计算”。请求里的非法上限在校验阶段
+  就被拒绝（422），既不生效也不改状态。
+- 推进期间，`GET /calibration/state`、`/params`、`/config` 只能读到**已提交**的结果
+  （会话锁保证查询要么在轮次开始前、要么在整套提交之后读取）。
+- 未设阈值时推进返回 409，随请求附带的上限同样不写入配置。
 
 题目演示参数（N=4、B=6、R=2）下，**同一阈值的两轮轨迹**为：
 
@@ -160,13 +194,40 @@ docker compose logs -f calibration-api
 `threshold_changed` 且 `params_withdrawn=true`。再推进两轮（6 + 2）后，
 T=9 的新尺度发布：`scale_layer1=0.0708661417`、`scale_layer2≈0.2618078815`。
 
-### 4.6 辅助观察接口
+### 4.6 中途把两个上限都降到 1（本次修复的场景）
+
+在同一阈值下先跑一轮 `B=4/R=4`（4 次首层、留存 4 条），然后任选一种入口：
+
+- 用法 A：`PUT /calibration/config`，body `{ "compute_budget": 1, "retain_limit": 1 }`，
+  再 `POST /calibration/rounds/advance`（body `{}`）；
+- 用法 B：`POST /calibration/rounds/advance`，body
+  `{ "compute_budget": 1, "retain_limit": 1 }`。
+
+预期收紧轮回包关键字段（实测两种入口结果一致）：
+
+```json
+{
+  "computations_this_round": 1, "l1_computations": 0, "l2_computations": 1,
+  "retained_count": 1, "retained_samples": [3],
+  "completed_samples": [0], "pending_samples": [1, 2],
+  "params_available": false,
+  "breakdown": {"discarded_over_limit": 2}
+}
+```
+
+之后每轮实算 ≤ 1、轮末留存 ≤ 1，继续推进到 `params_available=true`（4/4 算齐）。
+`GET /calibration/config` 与 `GET /calibration/state` 的 `config` 都回显 `1/1`。
+若在收紧轮传入非法值（如 `retain_limit: 0`），返回 422；进度、尺度、轮次记录原样，
+`/config` 也不会变成非法值。
+
+### 4.7 辅助观察接口
 
 - `GET /calibration/samples`：4 条内置样本与 8 个特征名；
 - `GET /calibration/model`：模型结构（8→6→3、种子、类别名）；
 - `GET /calibration/state`：每样本状态、留存的首层浮点向量、运行最大绝对值、最近事件；
 - `GET /calibration/history`：每轮回执与阈值变更/发布/撤下审计；
-- `POST /calibration/reset`：清空进度（可带 `{"threshold": 4.0}` 同时换阈值）。
+- `POST /calibration/reset`：清空进度（可带 `{"threshold": 4.0}` 同时换阈值；
+  带阈值时即使与当前相同也会无条件清空并作废已发布参数）。
 
 ## 5. 本地运行（不用 Docker 时）
 
@@ -179,12 +240,12 @@ uvicorn app.main:app --host 0.0.0.0 --port 8000
 自测：
 
 ```bash
-python3 tests/test_calibration.py     # 109 项离线断言（状态机/数学/不变量）
+python3 tests/test_calibration.py     # 163 项离线断言（状态机/数学/不变量/收紧与原子性）
 # 先启动服务，再跑 HTTP 端到端：
 python3 scripts/selfcheck.py http://127.0.0.1:8000
 ```
 
-`scripts/selfcheck.py` 会完整跑第 4 节的场景 A/B/C 并把转录写入
+`scripts/selfcheck.py` 会完整跑第 4 节的场景 A–G，并把转录写入
 `selfcheck-transcript.txt`、汇总写入 `selfcheck-summary.json`。
 
 ## 6. 目录结构
@@ -200,7 +261,7 @@ python3 scripts/selfcheck.py http://127.0.0.1:8000
 ├── scripts/
 │   └── selfcheck.py     # HTTP 端到端场景自测（纯标准库发请求 + NumPy 独立核对）
 ├── tests/
-│   └── test_calibration.py  # 离线单元/属性测试（109 项断言）
+│   └── test_calibration.py  # 离线单元/属性测试（163 项断言）
 ├── Dockerfile
 ├── docker-compose.yml
 ├── .dockerignore

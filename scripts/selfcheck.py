@@ -7,7 +7,12 @@
   * 跨轮首层浮点输出最多留存 2 条；
   * 场景 A：第 1 轮后、第 2 轮前改阈值，观察新参数何时可取；
   * 场景 B：参数已可取用时再改阈值，验证立即撤下与重新校准；
-  * 场景 C：reset 并以新阈值重放。
+  * 场景 C：reset 并以新阈值重放；
+  * 场景 D：已留存 4 条时用 PUT /config 同时把两个上限降到 1，继续推进到发布；
+  * 场景 E：同样的收紧改由推进请求体携带新上限；
+  * 场景 F：轮次失败（非法入参 422 / 未设阈值 409）不改状态与轮次记录，
+           随请求的新上限也不生效；
+  * 场景 G：回归题目演示参数（6/2）下的 6+2 两轮轨迹。
 
 只依赖标准库 urllib 发 HTTP；尺度核对复用项目内 app.model 的同一套模型常量，
 并在脚本内再写一遍独立公式交叉验证。
@@ -32,6 +37,7 @@ sys.path.insert(0, str(ROOT))
 
 import numpy as np  # noqa: E402
 
+from app.calibration import CalibrationError  # noqa: E402
 from app.model import CALIBRATION_X, build_model  # noqa: E402
 
 BASE = sys.argv[1] if len(sys.argv) > 1 else "http://127.0.0.1:8000"
@@ -268,6 +274,160 @@ def main() -> int:
     check("state 暴露 2 条留存首层浮点向量（每条 6 维）",
           len(ret) == 2 and all(len(v["layer1_float"]) == 6 for v in ret),
           f"retained={len(ret)}")
+
+    # =============================================================== 场景 D
+    log("\n" + "#" * 90)
+    log("# 场景 D：先留存 4 条，再用 PUT /config 同时把上限降到 1，继续推进到发布")
+    log("#" * 90)
+    call("POST", "/calibration/reset", {"threshold": 6.0})
+    _, hist_before_d = call("GET", "/calibration/history")
+    n_before_d = len(hist_before_d["rounds"])
+    call("PUT", "/calibration/config", {"compute_budget": 4, "retain_limit": 4})
+    _, rd0 = call("POST", "/calibration/rounds/advance", {})
+    check("D-预热轮实算4并留4",
+          rd0["computations_this_round"] == 4 and rd0["retained_count"] == 4,
+          f"{rd0['computations_this_round']}/{rd0['retained_count']}")
+
+    call("PUT", "/calibration/config", {"compute_budget": 1, "retain_limit": 1})
+    _, cfgd = call("GET", "/calibration/config")
+    check("D-配置先改为 1/1", cfgd["compute_budget"] == 1 and cfgd["retain_limit"] == 1, str(cfgd))
+
+    st_d, rd1 = call("POST", "/calibration/rounds/advance", {})
+    check("D-收紧轮不报 500（HTTP 200）", st_d == 200, f"实际 {st_d}")
+    check("D-收紧轮实算=1（无幽灵二层）", rd1["computations_this_round"] == 1,
+          str(rd1["computations_this_round"]))
+    check("D-收紧轮留存=1（<= 新上限）", rd1["retained_count"] == 1, str(rd1["retained_count"]))
+    check("D-超额首层被丢弃 2 条", rd1["breakdown"].get("discarded_over_limit") == 2,
+          str(rd1["breakdown"]))
+    check("D-丢弃样本回到待处理（完成+留存+待处理=4）",
+          rd1["completed_count"] + rd1["retained_count"] + len(rd1["pending_samples"]) == 4,
+          str(rd1["breakdown"]))
+    _, st_now = call("GET", "/calibration/state")
+    check("D-state 配置与回包一致", st_now["config"]["compute_budget"] == 1
+          and st_now["config"]["retain_limit"] == 1, str(st_now["config"]))
+    check("D-已完成样本与二层统计保留", st_now["progress"]["completed_count"] >= 1
+          and st_now["max_abs_layer2_output"] is not None,
+          str(st_now["progress"]))
+
+    rounds_d = 1
+    while True:
+        _, rr = call("POST", "/calibration/rounds/advance", {})
+        rounds_d += 1
+        check(f"D-第{rounds_d}轮实算<=1", rr["computations_this_round"] <= 1,
+              str(rr["computations_this_round"]))
+        check(f"D-第{rounds_d}轮留存<=1", rr["retained_count"] <= 1, str(rr["retained_count"]))
+        if rr["params_available"]:
+            break
+        if rounds_d > 30:
+            check("D-30 轮内未发布", False, "超时")
+            break
+    check("D-收紧后继续推进到参数发布", rr["params_available"] is True)
+    _, p6d = call("GET", "/calibration/params")
+    assert_scales(p6d["params"], 6.0, "D-T=6 收紧后发布参数")
+    _, hist_d = call("GET", "/calibration/history")
+    rounds_d_new = hist_d["rounds"][n_before_d:]
+    post_d = rounds_d_new[1:]  # 首轮是预热轮（旧上限 4/4）
+    check("D-收紧后所有轮次每轮实算<=1且留存<=1",
+          all(r["computations_this_round"] <= 1 and r["retained_count"] <= 1 for r in post_d),
+          str([(r["computations_this_round"], r["retained_count"]) for r in post_d]))
+    check("D-丢弃重算体现在本 epoch 轮次记录（总实算=8+2）",
+          sum(r["computations_this_round"] for r in rounds_d_new) == 10,
+          str(sum(r["computations_this_round"] for r in rounds_d_new)))
+
+    # =============================================================== 场景 E
+    log("\n" + "#" * 90)
+    log("# 场景 E：推进请求体自带新上限（同时降到 1），不再 PUT /config")
+    log("#" * 90)
+    call("POST", "/calibration/reset", {"threshold": 6.0})
+    call("PUT", "/calibration/config", {"compute_budget": 4, "retain_limit": 4})
+    _, re0 = call("POST", "/calibration/rounds/advance", {})
+    check("E-预热轮实算4并留4",
+          re0["computations_this_round"] == 4 and re0["retained_count"] == 4)
+    st_e, re1 = call("POST", "/calibration/rounds/advance", {"compute_budget": 1, "retain_limit": 1})
+    check("E-推进回包 200", st_e == 200, f"实际 {st_e}")
+    check("E-本轮实算=1 且留存=1",
+          re1["computations_this_round"] == 1 and re1["retained_count"] == 1,
+          f"{re1['computations_this_round']}/{re1['retained_count']}")
+    check("E-新上限随推进生效（配置回显 1/1）",
+          re1["compute_budget"] == 1 and re1["retain_limit"] == 1,
+          f"{re1['compute_budget']}/{re1['retain_limit']}")
+    _, cfg_e = call("GET", "/calibration/config")
+    check("E-GET /config 读到 1/1", cfg_e["compute_budget"] == 1 and cfg_e["retain_limit"] == 1)
+    rounds_e = 1
+    while True:
+        _, rr = call("POST", "/calibration/rounds/advance", {})
+        rounds_e += 1
+        if rr["params_available"]:
+            break
+        if rounds_e > 30:
+            check("E-30 轮内未发布", False, "超时")
+            break
+    check("E-继续推进到发布", rr["params_available"] is True)
+    _, p6e = call("GET", "/calibration/params")
+    assert_scales(p6e["params"], 6.0, "E-T=6 发布参数")
+
+    # =============================================================== 场景 F
+    log("\n" + "#" * 90)
+    log("# 场景 F：轮次失败（入参非法/未设阈值）不改状态、不改轮次记录、不生效新上限")
+    log("#" * 90)
+    _, hist0 = call("GET", "/calibration/history")
+    _, state0 = call("GET", "/calibration/state")
+    _, cfg0 = call("GET", "/calibration/config")
+    n_rounds0 = hist0["round_count"]
+
+    st_f, err_f = call("POST", "/calibration/rounds/advance", {"retain_limit": 0}, expect_status=422)
+    check("F-非法留存上限 -> 422", st_f == 422, str(st_f))
+    _, state1 = call("GET", "/calibration/state")
+    _, cfg1 = call("GET", "/calibration/config")
+    _, hist1 = call("GET", "/calibration/history")
+    check("F-失败后轮次记录未新增", hist1["round_count"] == n_rounds0,
+          f"{hist1['round_count']} vs {n_rounds0}")
+    check("F-失败后进度原样", state1["progress"] == state0["progress"], str(state1["progress"]))
+    check("F-失败后尺度/参数原样",
+          state1["params_available"] == state0["params_available"]
+          and state1["max_abs_layer2_output"] == state0["max_abs_layer2_output"])
+    check("F-失败后新上限不生效（仍为 1/1 且未写入非法值）",
+          cfg1["compute_budget"] == cfg0["compute_budget"]
+          and cfg1["retain_limit"] == cfg0["retain_limit"], str(cfg1))
+
+    # 未设阈值时推进：409，且请求体里的上限不得写入配置
+    # 注意：reset 不传阈值只清空进度、保留当前阈值；要回到“未设阈值”需新起进程。
+    # 这里单独起一个临时会话验证（不污染当前服务状态）。
+    from app.calibration import CalibrationSession as _Session
+    _s = _Session()
+    try:
+        _s.advance(compute_budget=9, retain_limit=9)
+        check("F-未设阈值推进 -> 409", False, "没有抛错")
+    except CalibrationError as e:
+        check("F-未设阈值推进 -> 409", e.status_code == 409 and e.code == "threshold_not_set",
+              f"{e.status_code}/{e.code}")
+    check("F-409 时随请求上限不生效（会话侧）",
+          _s.config_dict()["compute_budget"] == 6 and _s.config_dict()["retain_limit"] == 2,
+          str(_s.config_dict()))
+    check("F-409 时轮次记录未新增（会话侧）", len(_s.history) == 0, str(len(_s.history)))
+    _, cfg_u = call("GET", "/calibration/config")
+    check("F-409 验证不影响运行中服务配置",
+          cfg_u["compute_budget"] == 1 and cfg_u["retain_limit"] == 1, str(cfg_u))
+    _, hist_u = call("GET", "/calibration/history")
+    check("F-409 验证不影响运行中服务轮次记录",
+          hist_u["round_count"] == hist1["round_count"],
+          f"{hist_u['round_count']} vs {hist1['round_count']}")
+
+    # =============================================================== 场景 G
+    log("\n" + "#" * 90)
+    log("# 场景 G：题目演示参数（6/2）下留存 2 条，两轮推进仍符合原轨迹")
+    log("#" * 90)
+    call("POST", "/calibration/reset", {"threshold": 6.0})
+    call("PUT", "/calibration/config", {"compute_budget": 6, "retain_limit": 2})
+    _, rg1 = call("POST", "/calibration/rounds/advance", {})
+    check("G-第1轮 6/4+2/留存2", rg1["computations_this_round"] == 6
+          and rg1["l1_computations"] == 4 and rg1["l2_computations"] == 2
+          and rg1["retained_count"] == 2)
+    _, rg2 = call("POST", "/calibration/rounds/advance", {})
+    check("G-第2轮 2 次算齐", rg2["computations_this_round"] == 2
+          and rg2["retained_count"] == 0 and rg2["params_available"] is True)
+    _, p6g = call("GET", "/calibration/params")
+    assert_scales(p6g["params"], 6.0, "G-T=6 演示参数")
 
     # 汇总
     log("\n" + "=" * 90)

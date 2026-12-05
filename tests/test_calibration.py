@@ -241,6 +241,212 @@ def test_quantization_range() -> None:
     check("大阈值尺度=100/127", abs(s12 - 100 / 127) < 1e-15)
 
 
+def test_tighten_caps_midway() -> None:
+    print("\n[7] 中途同时收紧预算与留存上限：不 500、记账一致、收紧后能算齐")
+    # 先留 4 条（B=4/R=4），随后两种入口都把上限降到 1
+    for mode in ("config_then_advance", "caps_in_advance"):
+        s = CalibrationSession()
+        s.update_config(4, 4)
+        s.set_threshold(6.0)
+        r0 = s.advance()
+        check(f"{mode}: 预热轮实算4并留4", r0["computations_this_round"] == 4 and r0["retained_count"] == 4)
+
+        if mode == "config_then_advance":
+            s.update_config(1, 1)
+            cfg = s.config_dict()
+            check(f"{mode}: 配置先改后 GET 回显 1/1", cfg["compute_budget"] == 1 and cfg["retain_limit"] == 1)
+            r1 = s.advance()
+        else:
+            r1 = s.advance(1, 1)
+
+        check(f"{mode}: 收紧轮不报 500 且实算=1", r1["computations_this_round"] == 1,
+              str(r1["computations_this_round"]))
+        check(f"{mode}: 轮末留存 <= 新上限 1", r1["retained_count"] <= 1, str(r1["retained_count"]))
+        check(f"{mode}: 轮末留存确实为 1", r1["retained_count"] == 1, str(r1["retained_count"]))
+        check(f"{mode}: 逾期首层被丢弃(2 条)", r1["breakdown"]["discarded_over_limit"] == 2,
+              str(r1["breakdown"].get("discarded_over_limit")))
+        check(f"{mode}: 丢弃样本回到待处理集合（4 条仍待完成）",
+              r1["completed_count"] + r1["retained_count"] + len(r1["pending_samples"]) == 4,
+              str(r1["completed_samples"]) + str(r1["retained_samples"]) + str(r1["pending_samples"]))
+        check(f"{mode}: 会话配置已提交 1/1", s.compute_budget == 1 and s.retain_limit == 1,
+              f"{s.compute_budget}/{s.retain_limit}")
+        snap = s.state_snapshot()
+        check(f"{mode}: state.config 与 advance 日志一致",
+              snap["config"]["compute_budget"] == 1 and snap["config"]["retain_limit"] == 1)
+        hist = s.history_payload()["rounds"]
+        check(f"{mode}: 轮次记录与实算一致（末轮只记 1 次，无幽灵二层）",
+              hist[-1]["computations_this_round"] == 1 and hist[-1]["retained_count"] == 1,
+              str(hist[-1]["computations_this_round"]))
+
+        # 收紧后继续推进：每轮 <= 1 次、留存 <= 1，最终算齐且与全批参考一致
+        rounds, total = 1, r1["computations_this_round"]
+        for _ in range(20):
+            r = s.advance()
+            rounds += 1
+            total += r["computations_this_round"]
+            if r["params_available"]:
+                break
+        check(f"{mode}: 收紧后可继续推进并发布", r["params_available"] is True)
+        hist_after = s.history_payload()["rounds"][1:]  # 第 1 轮为预热轮（旧上限 4/4）
+        max_calc = max(h["computations_this_round"] for h in hist_after)
+        max_ret = max(h["retained_count"] for h in hist_after)
+        check(f"{mode}: 收紧后每轮实算 <=1 且留存 <=1", max_calc <= 1 and max_ret <= 1,
+              f"calc={max_calc} retain={max_ret}")
+        ref = full_calibration_reference(build_model(), CALIBRATION_X, 6.0)
+        p = s.params_envelope()["params"]
+        check(f"{mode}: 发布尺度仍等于全批参考", abs(p["scale_layer2"] - ref["scale_layer2"]) < 1e-12)
+        n_discarded = sum(h["breakdown"].get("discarded_over_limit", 0) for h in s.history_payload()["rounds"])
+        total_all = sum(h["computations_this_round"] for h in s.history_payload()["rounds"])
+        check(f"{mode}: 丢弃重算体现在实算总数（全 epoch = 8 必需 + 2 次首层重算）",
+              total_all == 2 * s.n_samples + n_discarded, f"total={total_all} discarded={n_discarded}")
+        check(f"{mode}: 已完成结果保留（历史完成样本不回退）",
+              all(h["completed_count"] <= 4 for h in s.history_payload()["rounds"]))
+        check(f"{mode}: 收紧后 {rounds} 轮算齐（6 次实算每轮至多 1 次）", rounds >= 6, str(rounds))
+
+
+def test_round_failure_is_atomic() -> None:
+    print("\n[8] 轮次失败：进度/尺度/轮次记录原样，新上限不生效")
+    s = CalibrationSession()
+    s.update_config(6, 2)
+    s.set_threshold(6.0)
+    s.advance()  # 留 2 条
+    before = s.advance()  # 算齐并发布
+    check("前置：算齐已发布", before["params_available"] is True)
+    state_before = s.state_snapshot()
+    hist_before = len(s.history)
+    params_before = state_before["params"]
+
+    expect_error("已发布状态下传入非法留存上限 -> 422 且不改配置",
+                 lambda: s.advance(retain_limit=0), 422, "invalid_retain")
+    snap = s.state_snapshot()
+    check("失败后轮次记录未新增", len(s.history) == hist_before, str(len(s.history)))
+    check("失败后参数仍在（未被撤下）", snap["params_available"] is True and snap["params"] == params_before)
+    check("失败后留存/完成原样",
+          snap["progress"]["retained_count"] == state_before["progress"]["retained_count"]
+          and snap["progress"]["completed_count"] == state_before["progress"]["completed_count"])
+    check("失败后新上限不生效", s.config_dict()["retain_limit"] == 2, str(s.config_dict()))
+
+    # 未发布场景：推进失败不得留下半轮计算
+    s2 = CalibrationSession()
+    s2.update_config(4, 4)
+    s2.set_threshold(6.0)
+    s2.advance()  # 留 4
+    snap2 = s2.state_snapshot()
+    hist2 = len(s2.history)
+    expect_error("中途传入非法预算 -> 422", lambda: s2.advance(compute_budget=0), 422, "invalid_budget")
+    snap2b = s2.state_snapshot()
+    check("失败后半轮计算不存在（完成/留存/统计与失败前一致）",
+          snap2b["progress"] == snap2["progress"]
+          and snap2b["max_abs_layer2_output"] == snap2["max_abs_layer2_output"])
+    check("失败后轮次记录未新增（无幽灵二层）", len(s2.history) == hist2, str(len(s2.history)))
+    check("失败后预算仍为 4", s2.config_dict()["compute_budget"] == 4)
+    r = s2.advance(2, 1)
+    check("失败后下一次成功推进不受影响", r["computations_this_round"] == 2 and r["retained_count"] <= 1,
+          f"calc={r['computations_this_round']} retain={r['retained_count']}")
+
+    # 未设阈值：推进失败也不能把随请求上限写进配置
+    s3 = CalibrationSession()
+    expect_error("未设阈值推进 -> 409", lambda: s3.advance(1, 1), 409, "threshold_not_set")
+    check("未设阈值失败后上限不生效", s3.config_dict()["compute_budget"] == 6
+          and s3.config_dict()["retain_limit"] == 2)
+
+    # 第 2 条二层前向真实抛错：本轮不得留下半轮计算（旧实现会出现“多算一条二层”）
+    s4 = CalibrationSession()
+    s4.update_config(4, 4)
+    s4.set_threshold(6.0)
+    s4.advance()  # 留 4
+    inner = s4.model
+
+    class BoomOnce:
+        def __init__(self, inner_model):
+            object.__setattr__(self, "_inner", inner_model)
+            object.__setattr__(self, "_calls", 0)
+
+        def __getattr__(self, name):
+            return getattr(object.__getattribute__(self, "_inner"), name)
+
+        def layer2_float(self, h):
+            n = object.__getattribute__(self, "_calls") + 1
+            object.__setattr__(self, "_calls", n)
+            if n == 2:
+                raise RuntimeError("模拟第 2 条二层前向失败")
+            return object.__getattribute__(self, "_inner").layer2_float(h)
+
+    snap_before = s4.state_snapshot()
+    s4.model = BoomOnce(inner)
+    raised = False
+    try:
+        s4.advance()
+    except RuntimeError:
+        raised = True
+    s4.model = inner
+    check("中途计算抛错会向上抛出", raised)
+    snap_after = s4.state_snapshot()
+    check("抛错后完成集合/留存/统计完全原样",
+          snap_after["progress"] == snap_before["progress"]
+          and snap_after["max_abs_layer2_output"] == snap_before["max_abs_layer2_output"])
+    check("抛错后轮次记录未新增（有计算无记录的问题不存在）", len(s4.history) == 1, str(len(s4.history)))
+    r = s4.advance()
+    check("失败后重试仍正常算齐", r["params_available"] is True and r["breakdown"]["discarded_over_limit"] == 0,
+          str(r["breakdown"]))
+
+
+def test_queries_read_only_committed() -> None:
+    print("\n[9] 推进期间查询只能读到已提交结果")
+    import threading
+    import time
+
+    s = CalibrationSession()
+    s.update_config(4, 4)
+    s.set_threshold(6.0)
+    s.advance()  # 首轮只跑首层（B=4/R=4 时 k=4、无二层），留 4 条
+    check("前置：留 4 条且未算齐",
+          s.state_snapshot()["progress"]["retained_count"] == 4
+          and s.state_snapshot()["params_available"] is False)
+
+    # 代理真实模型，只在二层前向注入延迟与开始信号（模型 dataclass 是冻结的，
+    # 用只读代理最稳妥）。
+    started = threading.Event()
+    inner = s.model
+
+    class SlowLayer2Model:
+        def __init__(self, inner_model):
+            object.__setattr__(self, "_inner", inner_model)
+
+        def __getattr__(self, name):
+            return getattr(object.__getattribute__(self, "_inner"), name)
+
+        def layer2_float(self, h):
+            started.set()
+            time.sleep(0.25)
+            return object.__getattribute__(self, "_inner").layer2_float(h)
+
+    s.model = SlowLayer2Model(inner)
+
+    result: dict = {}
+
+    def run_advance() -> None:
+        result["r"] = s.advance()
+
+    worker = threading.Thread(target=run_advance)
+    worker.start()
+    check("计算确实已在推进线程中开始", started.wait(2.0))
+    t0 = time.time()
+    snap = s.state_snapshot()
+    blocked = time.time() - t0
+    check("推进期间 state 查询被阻塞到轮次提交之后", blocked >= 0.1, f"blocked={blocked:.3f}s")
+    check("查询结果与提交后的轮次记录一致（无半轮状态）",
+          snap["progress"]["completed_count"] == 4
+          and snap["progress"]["retained_count"] == 0
+          and snap["params_available"] is True,
+          str(snap["progress"]))
+    worker.join(3.0)
+    check("推进线程正常结束", not worker.is_alive() and result["r"]["params_available"] is True)
+    s.model = inner
+    env = s.params_envelope()
+    check("params 查询同样只读到已提交参数", env["available"] is True and env["params"] is not None)
+
+
 def main() -> int:
     print("=" * 78)
     print("两层 INT8 校准会话离线自测")
@@ -251,6 +457,9 @@ def main() -> int:
     test_budget_retention_invariants()
     test_validation_and_reset()
     test_quantization_range()
+    test_tighten_caps_midway()
+    test_round_failure_is_atomic()
+    test_queries_read_only_committed()
     print("\n" + "=" * 78)
     print(f"断言 {CHECKS} 项，失败 {len(FAILURES)} 项")
     if FAILURES:
