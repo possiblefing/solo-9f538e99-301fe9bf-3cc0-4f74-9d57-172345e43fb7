@@ -1,0 +1,175 @@
+==========================================================================================
+端到端 HTTP 自测  base=http://127.0.0.1:8000  time=2026-12-05 03:52:42
+==========================================================================================
+✅ /health 就绪
+  ✅ GET /docs 返回 Swagger UI
+
+→ GET /calibration/samples
+  ← HTTP 200 {"sample_count": 4, "feature_names": ["area", "length", "width", "aspect", "perimeter", "texture", "contrast", "edge_density"], "samples": [{"sample_id": 0, "features": [1.2, 3.4, 0.8, 4.25, 5.1, 0.62, 1.1, 0.88]}, {"sample_id": 1, "features": [2.6, 1.5, 2.1, 0.71, 4.3, 0.41, 0.95, 0.35]}, {"sample_id": 2, "features": [0.9, 4.1, 0.55, 7.45, 6.2, 0.78, 1.42, 0.97]}, {"sample_id": 3, "features": [3.1, 2.2, 1.9, 1.16, 5.8, 0.55, 1.28, 0.61]}]}
+  ✅ 内置样本恰为 4 条
+  ✅ 每条样本 8 个特征
+
+→ POST /calibration/reset  body={}
+  ← HTTP 200 {"reset": true, "epoch": 1, "threshold": null, "params_available": false, "event": {"seq": 2, "time": "2026-12-05T03:52:42+00:00", "kind": "calibration_reset", "old_epoch": 0, "new_epoch": 1, "threshold": null, "message": "校准进度已重置（阈值保留），旧统计与已发布参数已清除"}, "message": "校准进度已重置（阈值保留），旧统计与已发布参数已清除", "config": {"compute_budget": 6, "retain_limit": 2, "ranges": {"compute_budget": [1, 1024], "retain_limit": [1, 128]}}}
+
+##########################################################################################
+# 场景 A：4 样本 / 每轮 6 次 / 留存 2；第 1 轮与第 2 轮之间改阈值
+##########################################################################################
+
+→ PUT /calibration/config  body={"compute_budget": 6, "retain_limit": 2}
+  ← HTTP 200 {"compute_budget": 6, "retain_limit": 2, "ranges": {"compute_budget": [1, 1024], "retain_limit": [1, 128]}}
+
+→ GET /calibration/config
+  ← HTTP 200 {"compute_budget": 6, "retain_limit": 2, "ranges": {"compute_budget": [1, 1024], "retain_limit": [1, 128]}}
+  ✅ 配置回显 budget=6 retain=2
+
+→ PUT /calibration/threshold  body={"threshold": 6.0}
+  ← HTTP 200 {"changed": true, "threshold": 6.0, "old_threshold": null, "epoch": 1, "old_epoch": 1, "params_available": false, "withdrawn": false, "event": {"seq": 4, "time": "2026-12-05T03:52:42+00:00", "kind": "threshold_set", "threshold": 6.0, "epoch": 1, "message": "首层裁剪阈值已设定为 6.0：首层尺度 scale_layer1 = 6.0/127 = 0.04724409449；请逐轮推进，按该阈值算齐全批 4 条样本后即可取用两层尺度"}, "message": "首层裁剪阈值已设定为 6.0：首层尺度 scale_layer1 = 6.0/127 = 0.04724409449；请逐轮推进，按该阈值算齐全批 4 条样本后即可取用两层尺度", "config": {"compute_budget": 6, "retain_limit": 2, "ranges": {"compute_budget": [1, 1024], "retain_limit": [1, 128]}}}
+
+→ POST /calibration/rounds/advance  body={}
+  ← HTTP 200 {"round": 1, "global_round": 1, "epoch": 1, "timestamp": "2026-12-05T03:52:42+00:00", "threshold": 6.0, "compute_budget": 6, "retain_limit": 2, "computations_this_round": 6, "l1_computations": 4, "l2_computations": 2, "budget_remaining": 0, "retained_count": 2, "retained_samples": [2, 3], "completed_count": 2, "completed_samples": [0, 1], "pending_samples": [], "params_available": false, "max_abs_layer2": 19.263849037245826, "breakdown": {"phase_a_drained_carried_l2": 0, "phase_b_layer1_acquired": 4, "phase_c_same_round_layer2": 2, "planned_layer1_count": 4, "retention_cap": 2, "compute_budget": 6}, "message": "本轮实算 6 次（首层 4、二层 2）；2 条首层浮点输出留存至下轮（上限 2），已完成 2/4 条，参数暂不可取用", "service": "defect-int8-activation-calibration", "params": null}
+  ✅ A-第1轮 computations_this_round=6
+  ✅ A-第1轮 l1=4 / l2=2
+  ✅ A-第1轮 retained_count=2
+  ✅ A-第1轮 retained_samples=[2,3]
+  ✅ A-第1轮 params_available=false
+  ✅ A-回包含 message 中文说明
+
+→ GET /calibration/params
+  ← HTTP 200 {"available": false, "epoch": 1, "threshold": 6.0, "params": null, "message": "参数暂不可取用：需在当前阈值下算齐全批 4 条样本（改阈值会清空进度并撤下已发布参数）"}
+  ✅ A-未算齐时 /params available=false 且无参数
+
+----- 在两轮之间修改阈值 6.0 -> 12.0 -----
+
+→ PUT /calibration/threshold  body={"threshold": 12.0}
+  ← HTTP 200 {"changed": true, "threshold": 12.0, "old_threshold": 6.0, "epoch": 2, "old_epoch": 1, "params_available": false, "withdrawn": false, "event": {"seq": 5, "time": "2026-12-05T03:52:42+00:00", "kind": "threshold_changed", "old_threshold": 6.0, "new_threshold": 12.0, "old_epoch": 1, "new_epoch": 2, "params_withdrawn": false, "message": "首层裁剪阈值由 6.0 改为 12.0：旧二层统计已作废（此前参数尚未发布），校准进度已清空；需按新阈值算齐全批 4 条样本才能取用两层尺度"}, "message": "首层裁剪阈值由 6.0 改为 12.0：旧二层统计已作废（此前参数尚未发布），校准进度已清空；需按新阈值算齐全批 4 条样本才能取用两层尺度", "config": {"compute_budget": 6, "retain_limit": 2, "ranges": {"compute_budget": [1, 1024], "retain_limit": [1, 128]}}}
+  ✅ A-改阈值 changed=true
+  ✅ A-此前未发布，withdrawn=false
+  ✅ A-epoch 变为 2
+
+→ GET /calibration/params
+  ← HTTP 200 {"available": false, "epoch": 2, "threshold": 12.0, "params": null, "message": "参数暂不可取用：需在当前阈值下算齐全批 4 条样本（改阈值会清空进度并撤下已发布参数）"}
+  ✅ A-改阈值后 /params 立即不可取用且无旧尺度
+
+→ GET /calibration/state
+  ← HTTP 200 {"service": "defect-int8-activation-calibration", "model": {"type": "two_layer_linear", "seed": 20261205, "input_dim": 8, "hidden_dim": 6, "output_dim": 3, "feature_names": ["area", "length", "width", "aspect", "perimeter", "texture", "contrast", "edge_density"], "class_names": ["scratch", "dent", "crack"]}, "sample_count": 4, "threshold": 12.0, "epoch": 2, "config": {"compute_budget": 6, "retain_limit": 2, "ranges": {"compute_budget": [1, 1024], "retain_limit": [1, 128]}}, "progress": {"completed_samples": [], "retained_samples": [], "pending_samples": [0, 1, 2, 3], "completed_count": 0, "retained_count": 0, "pending_count": 4}, "retained_layer1_float": [], "max_abs_layer2_output": null, "params_available": false, "params": null, "last_round": {"round": 1, "global_round": 1, "epoch": 1, "timestamp": "2026-12-05T03:52:42+00:00", "threshold": 6.0, "compute_budget": 6, "retain_limit": 2, "computations_this_round": 6, "l1_computations": 4, "l2_computations": 2, "budget_remaining": 0, "retained_count": 2, "retained_samples": [2, 3], "completed_count": 2, "completed_samples": [0, 1], "pending_samples": [], "params_available": false, "max_abs_layer2": 19.263849037245826, "breakdown": {"p
+  ✅ A-改阈值后进度清零（完成0/留存0）
+  ✅ A-改阈值后二层统计清空
+
+→ POST /calibration/rounds/advance  body={}
+  ← HTTP 200 {"round": 1, "global_round": 2, "epoch": 2, "timestamp": "2026-12-05T03:52:42+00:00", "threshold": 12.0, "compute_budget": 6, "retain_limit": 2, "computations_this_round": 6, "l1_computations": 4, "l2_computations": 2, "budget_remaining": 0, "retained_count": 2, "retained_samples": [2, 3], "completed_count": 2, "completed_samples": [0, 1], "pending_samples": [], "params_available": false, "max_abs_layer2": 22.18603725307829, "breakdown": {"phase_a_drained_carried_l2": 0, "phase_b_layer1_acquired": 4, "phase_c_same_round_layer2": 2, "planned_layer1_count": 4, "retention_cap": 2, "compute_budget": 6}, "message": "本轮实算 6 次（首层 4、二层 2）；2 条首层浮点输出留存至下轮（上限 2），已完成 2/4 条，参数暂不可取用", "service": "defect-int8-activation-calibration", "params": null}
+  ✅ A-新阈值第1轮仍实算6/留存2
+  ✅ A-新阈值第1轮仍不可取参数
+
+→ GET /calibration/params
+  ← HTTP 200 {"available": false, "epoch": 2, "threshold": 12.0, "params": null, "message": "参数暂不可取用：需在当前阈值下算齐全批 4 条样本（改阈值会清空进度并撤下已发布参数）"}
+  ✅ A-第2次推进后仍未算齐
+
+→ POST /calibration/rounds/advance  body={}
+  ← HTTP 200 {"round": 2, "global_round": 3, "epoch": 2, "timestamp": "2026-12-05T03:52:42+00:00", "threshold": 12.0, "compute_budget": 6, "retain_limit": 2, "computations_this_round": 2, "l1_computations": 0, "l2_computations": 2, "budget_remaining": 4, "retained_count": 0, "retained_samples": [], "completed_count": 4, "completed_samples": [0, 1, 2, 3], "pending_samples": [], "params_available": true, "max_abs_layer2": 33.427572074634796, "breakdown": {"phase_a_drained_carried_l2": 2, "phase_b_layer1_acquired": 0, "phase_c_same_round_layer2": 0, "planned_layer1_count": 0, "retention_cap": 2, "compute_budget": 6}, "message": "本轮实算 2 次（首层 0、二层 2）；全批 4 条样本已按阈值 12.0 算齐，两层尺度已发布，参数现在可取用", "service": "defect-int8-activation-calibration", "params": {"threshold": 12.0, "scale_layer1": 0.09448818897637795, "scale_layer2": 0.26320922893413223, "quantization_scheme": "symmetric_int8", "int8_range": [-127, 127], "scale_formula": {"layer1": "threshold / 127", "layer2": "max(abs(layer2_full_batch_output)) / 127"}, "max_abs_layer2_output": 33.427572074634796, "calibration_sample_count": 4, "epoch": 2, "published_at": "2026-12-05T03:52:42+00:00"}}
+  ✅ A-新阈值第2轮实算=2（仅二层）
+  ✅ A-第2轮留存清零
+  ✅ A-★此时新参数首次可取 params_available=true
+
+→ GET /calibration/params
+  ← HTTP 200 {"available": true, "epoch": 2, "threshold": 12.0, "params": {"threshold": 12.0, "scale_layer1": 0.09448818897637795, "scale_layer2": 0.26320922893413223, "quantization_scheme": "symmetric_int8", "int8_range": [-127, 127], "scale_formula": {"layer1": "threshold / 127", "layer2": "max(abs(layer2_full_batch_output)) / 127"}, "max_abs_layer2_output": 33.427572074634796, "calibration_sample_count": 4, "epoch": 2, "published_at": "2026-12-05T03:52:42+00:00"}, "message": "当前阈值下全批已算完，两层尺度可取用"}
+  ✅ A-/params available=true
+  ✅ A-T=12 新参数: scale_layer1 == T/127 (12.0/127=0.0944881890)
+  ✅ A-T=12 新参数: scale_layer2 == 全批max|y|/127 (ref=0.2632092289)
+  ✅ A-T=12 新参数: 量化区间声明为 [-127,127] 对称 INT8
+
+##########################################################################################
+# 场景 B：参数已可取用时改阈值 12.0 -> 9.0，验证立即撤下
+##########################################################################################
+
+→ GET /calibration/params
+  ← HTTP 200 {"available": true, "epoch": 2, "threshold": 12.0, "params": {"threshold": 12.0, "scale_layer1": 0.09448818897637795, "scale_layer2": 0.26320922893413223, "quantization_scheme": "symmetric_int8", "int8_range": [-127, 127], "scale_formula": {"layer1": "threshold / 127", "layer2": "max(abs(layer2_full_batch_output)) / 127"}, "max_abs_layer2_output": 33.427572074634796, "calibration_sample_count": 4, "epoch": 2, "published_at": "2026-12-05T03:52:42+00:00"}, "message": "当前阈值下全批已算完，两层尺度可取用"}
+  ✅ B-改前参数确实可取（T=12）
+
+→ PUT /calibration/threshold  body={"threshold": 9.0}
+  ← HTTP 200 {"changed": true, "threshold": 9.0, "old_threshold": 12.0, "epoch": 3, "old_epoch": 2, "params_available": false, "withdrawn": true, "event": {"seq": 7, "time": "2026-12-05T03:52:42+00:00", "kind": "threshold_changed", "old_threshold": 12.0, "new_threshold": 9.0, "old_epoch": 2, "new_epoch": 3, "params_withdrawn": true, "message": "首层裁剪阈值由 12.0 改为 9.0：旧二层统计随即作废，已发布参数已立即撤下；需按新阈值算齐全批 4 条样本才能重新取用两层尺度"}, "message": "首层裁剪阈值由 12.0 改为 9.0：旧二层统计随即作废，已发布参数已立即撤下；需按新阈值算齐全批 4 条样本才能重新取用两层尺度", "config": {"compute_budget": 6, "retain_limit": 2, "ranges": {"compute_budget": [1, 1024], "retain_limit": [1, 128]}}}
+  ✅ B-改阈值 changed=true
+  ✅ B-已发布参数被撤回 withdrawn=true
+  ✅ B-回包 params_available=false
+
+→ GET /calibration/params
+  ← HTTP 200 {"available": false, "epoch": 3, "threshold": 9.0, "params": null, "message": "参数暂不可取用：需在当前阈值下算齐全批 4 条样本（改阈值会清空进度并撤下已发布参数）"}
+  ✅ B-/params 立即撤下（available=false, params=null）
+
+→ GET /calibration/history
+  ← HTTP 200 {"round_count": 3, "rounds": [{"round": 1, "global_round": 1, "epoch": 1, "timestamp": "2026-12-05T03:52:42+00:00", "threshold": 6.0, "compute_budget": 6, "retain_limit": 2, "computations_this_round": 6, "l1_computations": 4, "l2_computations": 2, "budget_remaining": 0, "retained_count": 2, "retained_samples": [2, 3], "completed_count": 2, "completed_samples": [0, 1], "pending_samples": [], "params_available": false, "max_abs_layer2": 19.263849037245826, "breakdown": {"phase_a_drained_carried_l2": 0, "phase_b_layer1_acquired": 4, "phase_c_same_round_layer2": 2, "planned_layer1_count": 4, "retention_cap": 2, "compute_budget": 6}, "message": "本轮实算 6 次（首层 4、二层 2）；2 条首层浮点输出留存至下轮（上限 2），已完成 2/4 条，参数暂不可取用"}, {"round": 1, "global_round": 2, "epoch": 2, "timestamp": "2026-12-05T03:52:42+00:00", "threshold": 12.0, "compute_budget": 6, "retain_limit": 2, "computations_this_round": 6, "l1_computations": 4, "l2_computations": 2, "budget_remaining": 0, "retained_count": 2, "retained_samples": [2, 3], "completed_count": 2, "completed_samples": [0, 1], "pending_samples": [], "params_available": false, "max_abs_layer2": 22.18603725307829, "breakdown": {"phase_a_drained_carried_l2": 0, "phase_b_laye
+  ✅ B-审计记录 threshold_changed(params_withdrawn=true)
+
+→ POST /calibration/rounds/advance  body={}
+  ← HTTP 200 {"round": 1, "global_round": 4, "epoch": 3, "timestamp": "2026-12-05T03:52:42+00:00", "threshold": 9.0, "compute_budget": 6, "retain_limit": 2, "computations_this_round": 6, "l1_computations": 4, "l2_computations": 2, "budget_remaining": 0, "retained_count": 2, "retained_samples": [2, 3], "completed_count": 2, "completed_samples": [0, 1], "pending_samples": [], "params_available": false, "max_abs_layer2": 22.155457151949918, "breakdown": {"phase_a_drained_carried_l2": 0, "phase_b_layer1_acquired": 4, "phase_c_same_round_layer2": 2, "planned_layer1_count": 4, "retention_cap": 2, "compute_budget": 6}, "message": "本轮实算 6 次（首层 4、二层 2）；2 条首层浮点输出留存至下轮（上限 2），已完成 2/4 条，参数暂不可取用", "service": "defect-int8-activation-calibration", "params": null}
+  ✅ B-重算第1轮 6/留存2
+
+→ POST /calibration/rounds/advance  body={}
+  ← HTTP 200 {"round": 2, "global_round": 5, "epoch": 3, "timestamp": "2026-12-05T03:52:42+00:00", "threshold": 9.0, "compute_budget": 6, "retain_limit": 2, "computations_this_round": 2, "l1_computations": 0, "l2_computations": 2, "budget_remaining": 4, "retained_count": 0, "retained_samples": [], "completed_count": 4, "completed_samples": [0, 1, 2, 3], "pending_samples": [], "params_available": true, "max_abs_layer2": 33.249600950830875, "breakdown": {"phase_a_drained_carried_l2": 2, "phase_b_layer1_acquired": 0, "phase_c_same_round_layer2": 0, "planned_layer1_count": 0, "retention_cap": 2, "compute_budget": 6}, "message": "本轮实算 2 次（首层 0、二层 2）；全批 4 条样本已按阈值 9.0 算齐，两层尺度已发布，参数现在可取用", "service": "defect-int8-activation-calibration", "params": {"threshold": 9.0, "scale_layer1": 0.07086614173228346, "scale_layer2": 0.2618078815026053, "quantization_scheme": "symmetric_int8", "int8_range": [-127, 127], "scale_formula": {"layer1": "threshold / 127", "layer2": "max(abs(layer2_full_batch_output)) / 127"}, "max_abs_layer2_output": 33.249600950830875, "calibration_sample_count": 4, "epoch": 3, "published_at": "2026-12-05T03:52:42+00:00"}}
+  ✅ B-重算第2轮 2 次后可取
+
+→ GET /calibration/params
+  ← HTTP 200 {"available": true, "epoch": 3, "threshold": 9.0, "params": {"threshold": 9.0, "scale_layer1": 0.07086614173228346, "scale_layer2": 0.2618078815026053, "quantization_scheme": "symmetric_int8", "int8_range": [-127, 127], "scale_formula": {"layer1": "threshold / 127", "layer2": "max(abs(layer2_full_batch_output)) / 127"}, "max_abs_layer2_output": 33.249600950830875, "calibration_sample_count": 4, "epoch": 3, "published_at": "2026-12-05T03:52:42+00:00"}, "message": "当前阈值下全批已算完，两层尺度可取用"}
+  ✅ B-T=9 新参数: scale_layer1 == T/127 (9.0/127=0.0708661417)
+  ✅ B-T=9 新参数: scale_layer2 == 全批max|y|/127 (ref=0.2618078815)
+  ✅ B-T=9 新参数: 量化区间声明为 [-127,127] 对称 INT8
+
+→ POST /calibration/rounds/advance  body={}
+  ← HTTP 200 {"round": 3, "global_round": 6, "epoch": 3, "timestamp": "2026-12-05T03:52:42+00:00", "threshold": 9.0, "compute_budget": 6, "retain_limit": 2, "computations_this_round": 0, "l1_computations": 0, "l2_computations": 0, "budget_remaining": 6, "retained_count": 0, "retained_samples": [], "completed_count": 4, "completed_samples": [0, 1, 2, 3], "pending_samples": [], "params_available": true, "max_abs_layer2": 33.249600950830875, "breakdown": {"reason": "batch_already_complete"}, "message": "当前阈值下全批已算完，两层参数已可取用；若改阈值，旧参数会立即撤下并需重新校准", "service": "defect-int8-activation-calibration", "params": {"threshold": 9.0, "scale_layer1": 0.07086614173228346, "scale_layer2": 0.2618078815026053, "quantization_scheme": "symmetric_int8", "int8_range": [-127, 127], "scale_formula": {"layer1": "threshold / 127", "layer2": "max(abs(layer2_full_batch_output)) / 127"}, "max_abs_layer2_output": 33.249600950830875, "calibration_sample_count": 4, "epoch": 3, "published_at": "2026-12-05T03:52:42+00:00"}}
+  ✅ B-算齐后再推进：实算0且参数仍可用
+
+##########################################################################################
+# 场景 C：POST /calibration/reset 附带新阈值 4.0 重放
+##########################################################################################
+
+→ POST /calibration/reset  body={"threshold": 4.0}
+  ← HTTP 200 {"changed": true, "threshold": 4.0, "old_threshold": 9.0, "epoch": 4, "old_epoch": 3, "params_available": false, "withdrawn": true, "event": {"seq": 9, "time": "2026-12-05T03:52:42+00:00", "kind": "threshold_changed", "old_threshold": 9.0, "new_threshold": 4.0, "old_epoch": 3, "new_epoch": 4, "params_withdrawn": true, "message": "首层裁剪阈值由 9.0 改为 4.0：旧二层统计随即作废，已发布参数已立即撤下；需按新阈值算齐全批 4 条样本才能重新取用两层尺度"}, "message": "首层裁剪阈值由 9.0 改为 4.0：旧二层统计随即作废，已发布参数已立即撤下；需按新阈值算齐全批 4 条样本才能重新取用两层尺度", "config": {"compute_budget": 6, "retain_limit": 2, "ranges": {"compute_budget": [1, 1024], "retain_limit": [1, 128]}}}
+  ✅ C-reset 带阈值生效
+
+→ POST /calibration/rounds/advance  body={"compute_budget": 6, "retain_limit": 2}
+  ← HTTP 200 {"round": 1, "global_round": 7, "epoch": 4, "timestamp": "2026-12-05T03:52:42+00:00", "threshold": 4.0, "compute_budget": 6, "retain_limit": 2, "computations_this_round": 6, "l1_computations": 4, "l2_computations": 2, "budget_remaining": 0, "retained_count": 2, "retained_samples": [2, 3], "completed_count": 2, "completed_samples": [0, 1], "pending_samples": [], "params_available": false, "max_abs_layer2": 14.811496431907363, "breakdown": {"phase_a_drained_carried_l2": 0, "phase_b_layer1_acquired": 4, "phase_c_same_round_layer2": 2, "planned_layer1_count": 4, "retention_cap": 2, "compute_budget": 6}, "message": "本轮实算 6 次（首层 4、二层 2）；2 条首层浮点输出留存至下轮（上限 2），已完成 2/4 条，参数暂不可取用", "service": "defect-int8-activation-calibration", "params": null}
+  ✅ C-第1轮 6/留存2（请求体覆盖 caps）
+
+→ POST /calibration/rounds/advance  body={}
+  ← HTTP 200 {"round": 2, "global_round": 8, "epoch": 4, "timestamp": "2026-12-05T03:52:42+00:00", "threshold": 4.0, "compute_budget": 6, "retain_limit": 2, "computations_this_round": 2, "l1_computations": 0, "l2_computations": 2, "budget_remaining": 4, "retained_count": 0, "retained_samples": [], "completed_count": 4, "completed_samples": [0, 1, 2, 3], "pending_samples": [], "params_available": true, "max_abs_layer2": 19.71231633854793, "breakdown": {"phase_a_drained_carried_l2": 2, "phase_b_layer1_acquired": 0, "phase_c_same_round_layer2": 0, "planned_layer1_count": 0, "retention_cap": 2, "compute_budget": 6}, "message": "本轮实算 2 次（首层 0、二层 2）；全批 4 条样本已按阈值 4.0 算齐，两层尺度已发布，参数现在可取用", "service": "defect-int8-activation-calibration", "params": {"threshold": 4.0, "scale_layer1": 0.031496062992125984, "scale_layer2": 0.15521508927990496, "quantization_scheme": "symmetric_int8", "int8_range": [-127, 127], "scale_formula": {"layer1": "threshold / 127", "layer2": "max(abs(layer2_full_batch_output)) / 127"}, "max_abs_layer2_output": 19.71231633854793, "calibration_sample_count": 4, "epoch": 4, "published_at": "2026-12-05T03:52:42+00:00"}}
+  ✅ C-第2轮算齐
+
+→ GET /calibration/params
+  ← HTTP 200 {"available": true, "epoch": 4, "threshold": 4.0, "params": {"threshold": 4.0, "scale_layer1": 0.031496062992125984, "scale_layer2": 0.15521508927990496, "quantization_scheme": "symmetric_int8", "int8_range": [-127, 127], "scale_formula": {"layer1": "threshold / 127", "layer2": "max(abs(layer2_full_batch_output)) / 127"}, "max_abs_layer2_output": 19.71231633854793, "calibration_sample_count": 4, "epoch": 4, "published_at": "2026-12-05T03:52:42+00:00"}, "message": "当前阈值下全批已算完，两层尺度可取用"}
+  ✅ C-T=4 参数: scale_layer1 == T/127 (4.0/127=0.0314960630)
+  ✅ C-T=4 参数: scale_layer2 == 全批max|y|/127 (ref=0.1552150893)
+  ✅ C-T=4 参数: 量化区间声明为 [-127,127] 对称 INT8
+
+##########################################################################################
+# 入参校验（HTTP 层 422）
+##########################################################################################
+
+→ PUT /calibration/threshold  body={"threshold": -1.0}
+  ← HTTP 422 {"detail": [{"type": "greater_than", "loc": ["body", "threshold"], "msg": "Input should be greater than 0", "input": -1.0, "ctx": {"gt": 0.0}}]}
+  ✅ 阈值负数 -> 422
+
+→ PUT /calibration/config  body={"compute_budget": 0}
+  ← HTTP 422 {"detail": [{"type": "greater_than_equal", "loc": ["body", "compute_budget"], "msg": "Input should be greater than or equal to 1", "input": 0, "ctx": {"ge": 1}}]}
+  ✅ 预算 0 -> 422
+
+→ POST /calibration/rounds/advance  body={"retain_limit": 99999}
+  ← HTTP 422 {"detail": [{"type": "less_than_equal", "loc": ["body", "retain_limit"], "msg": "Input should be less than or equal to 128", "input": 99999, "ctx": {"le": 128}}]}
+  ✅ 留存上限超范围 -> 422
+
+→ PUT /calibration/threshold  body={"threshold": 6.0}
+  ← HTTP 200 {"changed": true, "threshold": 6.0, "old_threshold": 4.0, "epoch": 5, "old_epoch": 4, "params_available": false, "withdrawn": true, "event": {"seq": 11, "time": "2026-12-05T03:52:42+00:00", "kind": "threshold_changed", "old_threshold": 4.0, "new_threshold": 6.0, "old_epoch": 4, "new_epoch": 5, "params_withdrawn": true, "message": "首层裁剪阈值由 4.0 改为 6.0：旧二层统计随即作废，已发布参数已立即撤下；需按新阈值算齐全批 4 条样本才能重新取用两层尺度"}, "message": "首层裁剪阈值由 4.0 改为 6.0：旧二层统计随即作废，已发布参数已立即撤下；需按新阈值算齐全批 4 条样本才能重新取用两层尺度", "config": {"compute_budget": 6, "retain_limit": 2, "ranges": {"compute_budget": [1, 1024], "retain_limit": [1, 128]}}}
+
+→ POST /calibration/rounds/advance  body={}
+  ← HTTP 200 {"round": 1, "global_round": 9, "epoch": 5, "timestamp": "2026-12-05T03:52:42+00:00", "threshold": 6.0, "compute_budget": 6, "retain_limit": 2, "computations_this_round": 6, "l1_computations": 4, "l2_computations": 2, "budget_remaining": 0, "retained_count": 2, "retained_samples": [2, 3], "completed_count": 2, "completed_samples": [0, 1], "pending_samples": [], "params_available": false, "max_abs_layer2": 19.263849037245826, "breakdown": {"phase_a_drained_carried_l2": 0, "phase_b_layer1_acquired": 4, "phase_c_same_round_layer2": 2, "planned_layer1_count": 4, "retention_cap": 2, "compute_budget": 6}, "message": "本轮实算 6 次（首层 4、二层 2）；2 条首层浮点输出留存至下轮（上限 2），已完成 2/4 条，参数暂不可取用", "service": "defect-int8-activation-calibration", "params": null}
+
+→ GET /calibration/state
+  ← HTTP 200 {"service": "defect-int8-activation-calibration", "model": {"type": "two_layer_linear", "seed": 20261205, "input_dim": 8, "hidden_dim": 6, "output_dim": 3, "feature_names": ["area", "length", "width", "aspect", "perimeter", "texture", "contrast", "edge_density"], "class_names": ["scratch", "dent", "crack"]}, "sample_count": 4, "threshold": 6.0, "epoch": 5, "config": {"compute_budget": 6, "retain_limit": 2, "ranges": {"compute_budget": [1, 1024], "retain_limit": [1, 128]}}, "progress": {"completed_samples": [0, 1], "retained_samples": [2, 3], "pending_samples": [], "completed_count": 2, "retained_count": 2, "pending_count": 0}, "retained_layer1_float": [{"sample_id": 2, "layer1_float": [-8.2731055054, -0.7503880411, 7.4193949563, 3.6954827449, -6.9633947386, 3.1905143635], "layer1_abs_max": 8.273105505447402}, {"sample_id": 3, "layer1_float": [-4.582665403, 2.5997795299, -3.1292408322, 1.3702113, -15.0253542088, -4.5275368102], "layer1_abs_max": 15.025354208758229}], "max_abs_layer2_output": 19.263849037245826, "params_available": false, "params": null, "last_round": {"round": 1, "global_round": 9, "epoch": 5, "timestamp": "2026-12-05T03:52:42+00:00", "threshold": 6.0, "compute_budg
+  ✅ state 暴露 2 条留存首层浮点向量（每条 6 维）
+
+==========================================================================================
+HTTP 自测断言 49 项，失败 0 项
+全部通过 ✅
+==========================================================================================
+
+[transcript] /workspace/selfcheck-transcript.txt
+[summary]   /workspace/selfcheck-summary.json
